@@ -78,6 +78,8 @@ from arkane.thermo import ThermoJob
 
 species_dict, transition_state_dict, reaction_dict, network_dict = dict(), dict(), dict(), dict()
 job_list = list()
+# Labeled reaction path counts given in reaction(), by reaction label, passed on to the reaction's kinetics() job.
+labeled_paths_dict = dict()
 
 
 def database(thermoLibraries=None, transportLibraries=None, reactionLibraries=None, frequenciesLibraries=None,
@@ -286,9 +288,20 @@ def transitionState(label, *args, **kwargs):
     return ts
 
 
-def reaction(label, reactants, products, transitionState=None, kinetics=None, tunneling=''):
-    """Load a reaction from an input file"""
-    global reaction_dict, species_dict, transition_state_dict
+def reaction(label, reactants, products, transitionState=None, kinetics=None, tunneling='', labeledPaths=None):
+    """
+    Load a reaction from an input file.
+
+    ``labeledPaths`` is the number of labeled reaction paths, in three dimensions, that the transition state stands
+    for: the atom maps of the reaction through it, each counted once per configuration of the saddle point it allows
+    (twice for a hydrogen shift onto a planar radical center, once per face). When given, the kinetics job compares
+    it with the paths the symmetry numbers count and multiplies the rate by the quotient if it is a whole number
+    (see ``KineticsJob.reconcile_labeled_paths()``).
+    """
+    global reaction_dict, species_dict, transition_state_dict, labeled_paths_dict
+    if labeledPaths is not None and (isinstance(labeledPaths, bool) or not isinstance(labeledPaths, int)
+                                     or labeledPaths < 1):
+        raise InputError(f'labeledPaths must be a positive integer, got {labeledPaths!r} for reaction {label}.')
     if label in reaction_dict:
         label = label + transitionState
         if label in reaction_dict:
@@ -338,6 +351,8 @@ def reaction(label, reactants, products, transitionState=None, kinetics=None, tu
 
     if isinstance(rxn, Reaction):
         reaction_dict[label] = rxn
+        if labeledPaths is not None:
+            labeled_paths_dict[label] = labeledPaths
     else:
         for i in range(len(rxn)):
             reaction_dict[label + str(i)] = rxn[i]
@@ -436,13 +451,14 @@ def network(label, isomers=None, reactants=None, products=None, pathReactions=No
 
 def kinetics(label, Tmin=None, Tmax=None, Tlist=None, Tcount=0, sensitivity_conditions=None, three_params=True):
     """Generate a kinetics job"""
-    global job_list, reaction_dict
+    global job_list, reaction_dict, labeled_paths_dict
     try:
         rxn = reaction_dict[label]
     except KeyError:
         raise ValueError('Unknown reaction label {0!r} for kinetics() job.'.format(label))
     job = KineticsJob(reaction=rxn, Tmin=Tmin, Tmax=Tmax, Tcount=Tcount, Tlist=Tlist,
-                      sensitivity_conditions=sensitivity_conditions, three_params=three_params)
+                      sensitivity_conditions=sensitivity_conditions, three_params=three_params,
+                      labeled_paths=labeled_paths_dict.get(label))
     job_list.append(job)
 
 
@@ -597,10 +613,11 @@ def load_input_file(path):
     Load the Arkane input file located at `path` on disk, and return a list of
     the jobs defined in that file.
     """
-    global species_dict, transition_state_dict, reaction_dict, network_dict, job_list
+    global species_dict, transition_state_dict, reaction_dict, network_dict, job_list, labeled_paths_dict
 
     # Clear module-level variables
     species_dict, transition_state_dict, reaction_dict, network_dict = dict(), dict(), dict(), dict()
+    labeled_paths_dict = dict()
     job_list = []
 
     global_context = {'__builtins__': None}

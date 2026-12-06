@@ -50,6 +50,35 @@ from arkane.sensitivity import KineticsSensitivity as SensAnalysis
 ################################################################################
 
 
+def symmetry_path_count(reaction):
+    """
+    The number of reaction paths that the symmetry numbers and optical isomers in the partition functions of a
+    transition state theory rate count: the product over the reactants of sigma / m, divided by sigma / m of the
+    transition state, with sigma the product of the external and the internal (hindered-rotor) symmetry numbers and m
+    the number of optical isomers. A torsion treated as a harmonic oscillator carries no symmetry number here, so the
+    count is only complete when every torsion whose symmetry differs between the reactants and the transition state
+    is a hindered rotor.
+
+    Args:
+        reaction (Reaction): A reaction whose reactants and transition state have conformers.
+
+    Returns:
+        float: The number of paths counted.
+    """
+    def sigma_over_m(conformer):
+        sigma = 1
+        for mode in conformer.modes:
+            symmetry = getattr(mode, 'symmetry', None)
+            if symmetry:
+                sigma *= symmetry
+        return sigma / (conformer.optical_isomers or 1)
+
+    count = 1.0
+    for reactant in reaction.reactants:
+        count *= sigma_over_m(reactant.conformer)
+    return count / sigma_over_m(reaction.transition_state.conformer)
+
+
 class KineticsJob(object):
     """
     A representation of an Arkane kinetics job. This job is used to compute
@@ -63,8 +92,11 @@ class KineticsJob(object):
     """
 
     def __init__(self, reaction, Tmin=None, Tmax=None, Tlist=None, Tcount=0, sensitivity_conditions=None,
-                 three_params=True):
+                 three_params=True, labeled_paths=None):
         self.usedTST = False
+        self.labeled_paths = labeled_paths
+        self.symmetry_path_count = None
+        self.path_factor = 1
         self.Tmin = Tmin if Tmin is not None else (298, 'K')
         self.Tmax = Tmax if Tmax is not None else (2500, 'K')
         self.Tcount = Tcount if Tcount > 3 else 50
@@ -181,6 +213,9 @@ class KineticsJob(object):
         klist = np.zeros_like(self.Tlist.value_si)
         for i, t in enumerate(self.Tlist.value_si):
             klist[i] = self.reaction.calculate_tst_rate_coefficient(t)
+        if self.labeled_paths is not None:
+            self.path_factor = self.reconcile_labeled_paths()
+            klist *= self.path_factor
         order = len(self.reaction.reactants)
         klist *= 1e6 ** (order - 1)
         self.k_units = {1: 's^-1', 2: 'cm^3/(mol*s)', 3: 'cm^6/(mol^2*s)'}[order]
@@ -190,6 +225,44 @@ class KineticsJob(object):
         self.reaction.kinetics = Arrhenius().fit_to_data(self.Tlist.value_si, klist, kunits=self.k_units,
                                                          three_params=self.three_params)
         self.reaction.elementary_high_p = True
+
+    def reconcile_labeled_paths(self):
+        """
+        Compare the number of labeled reaction paths given for this reaction with the number that the symmetry numbers
+        and optical isomers of the computed structures count (``symmetry_path_count()``), and return the factor the
+        computed rate must be multiplied by.
+
+        The symmetry numbers count the labeled paths related to the computed saddle point by a rotation, an internal
+        rotation or, through the optical isomers, a reflection. They fall short when a computed structure has less
+        symmetry than the molecule: if the reactant conformer has no twofold axis although the two ends of the
+        molecule are equivalent, the paths from the second end pass through saddle points that no symmetry number
+        relates to the computed one. The given count divided by the symmetry count is the number of such copies.
+
+        The given count is of labeled paths in three dimensions, not of atom maps: a map that does not fix the
+        configuration of the saddle point stands for every configuration it allows. In a hydrogen shift onto a planar
+        radical center, each map passes through two saddle points, one on each face of the center, which the
+        symmetry numbers count either through the optical isomers of the saddle point or through the rotor of the
+        acceptor, so the count is twice the number of maps. A graph degeneracy (``Reaction.degeneracy``) passed
+        unchanged can make the quotient whole but wrong, which is why it is not taken from the reaction.
+
+        Returns:
+            int: The quotient if it is a whole number, otherwise 1, with a warning, since a fractional quotient means
+                 the two counts were made under different conventions and no factor can be trusted.
+        """
+        count = symmetry_path_count(self.reaction)
+        self.symmetry_path_count = count
+        quotient = self.labeled_paths / count
+        if round(quotient) < 1 or abs(quotient - round(quotient)) > 1e-6:
+            logging.warning(f'Reaction {self.reaction.label}: the {self.labeled_paths} labeled reaction paths given '
+                            f'are not a whole multiple of the {count:g} that the symmetry numbers and optical isomers '
+                            f'count; the rate is not corrected. The given count should include every configuration '
+                            f'of the saddle point a map allows, such as both faces of a planar radical center.')
+            return 1
+        if round(quotient) != 1:
+            logging.info(f'Reaction {self.reaction.label}: the symmetry numbers and optical isomers count {count:g} '
+                         f'of the {self.labeled_paths} labeled reaction paths; the rate is multiplied by '
+                         f'{round(quotient)}.')
+        return int(round(quotient))
 
     def write_output(self, output_directory):
         """
@@ -223,12 +296,12 @@ class KineticsJob(object):
                 tunneling = reaction.transition_state.tunneling
                 reaction.transition_state.tunneling = None
                 try:
-                    k0 = reaction.calculate_tst_rate_coefficient(T) * factor
+                    k0 = reaction.calculate_tst_rate_coefficient(T) * factor * self.path_factor
                 except SpeciesError:
                     k0 = 0
                 reaction.transition_state.tunneling = tunneling
                 try:
-                    k = reaction.calculate_tst_rate_coefficient(T) * factor
+                    k = reaction.calculate_tst_rate_coefficient(T) * factor * self.path_factor
                     kappa = k / k0
                 except (SpeciesError, ZeroDivisionError):
                     k = reaction.get_rate_coefficient(T)
@@ -282,6 +355,9 @@ class KineticsJob(object):
             f.write('# kinetics fitted using the two-parameter Arrhenius equation k = A * exp(-Ea/RT) \n')
 
         # Reaction path degeneracy is INCLUDED in the kinetics itself!
+        if self.symmetry_path_count is not None:
+            f.write(f'# Labeled reaction paths given: {self.labeled_paths}; counted by the symmetry numbers and '
+                    f'optical isomers: {self.symmetry_path_count:g}; rate multiplied by {self.path_factor}.\n')
         rxn_str = 'kinetics(label={0!r}, kinetics={1!r})'.format(reaction.label, reaction.kinetics)
         f.write('{0}\n\n'.format(prettify(rxn_str)))
 
